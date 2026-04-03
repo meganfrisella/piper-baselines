@@ -338,13 +338,13 @@ def main() -> None:
         parser.add_argument(
             "--seq-len",
             type=int,
-            default=256,
+            default=1024,
             help="Sequence length",
         )
         parser.add_argument(
             "--iterations",
             type=int,
-            default=2,
+            default=5,
             help="Number of training iterations",
         )
         parser.add_argument(

@@ -18,31 +18,46 @@ swiglu = true
 disable_bias_linear = true
 untie_embeddings_and_output_weights = true
 apply_layernorm_1p = true
+attention_backend = "flash"
 
 [training]
-micro_batch_size = 1
-global_batch_size = 128
-seq_length = 2048
+micro_batch_size = 4
+global_batch_size = 64
+seq_length = 512
 max_position_embeddings = 8192
-train_iters = 25
+train_iters = 5
+skip_iters = 3
 lr = 0.00015
 min_lr = 0.00001
 lr_decay_style = "cosine"
 weight_decay = 0.1
 clip_grad = 1.0
-use_distributed_optimizer = true
+use_distributed_optimizer = false
 log_interval = 1
-eval_iters = 1
+eval_iters = 0
 eval_interval = 10
 save_interval = 1000
 log_throughput = true
+cross_entropy_loss_fusion = true
+use_precision_aware_optimizer = true                                                                
+exp_avg_dtype = "fp16"                                                                              
+exp_avg_sq_dtype = "fp16"
 
-recompute_granularity = "selective"
-recompute_modules = ["core_attn", "mlp"]
+recompute_granularity = "full"
+recompute_method="uniform"
+recompute_num_layers=10
 
 [precision]
-dtype = "fp8"
+dtype = "bf16"
 
 [data]
 use_mock_data = true
 split = "90,5,5"
+
+[profiling]
+# Set nsys_profile = true (or pass --nsys-profile) to wrap torchrun with nsys.
+# Pair with training.profile = true so nsys uses --capture-range=cudaProfilerApi
+# and only records the steps bracketed by profile_step_start/end.
+nsys_profile = false
+nsys_output = "out/megatron_%q{LOCAL_RANK}"
+nsys_trace = "cuda,nvtx"

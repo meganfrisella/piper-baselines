@@ -13,9 +13,10 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, List
-import tomllib 
+from typing import Any, Dict, List, Optional
+import tomllib
 
 def _required(section: Dict[str, Any], key: str, section_name: str) -> Any:
     if key not in section:
@@ -64,12 +65,17 @@ def _load_config(path: Path) -> Dict[str, Any]:
 
 
 def _run_and_report_avg_throughput(
-    cmd: List[str], env: Dict[str, str], tokens_per_iter: int, num_gpus: int
+    cmd: List[str], env: Dict[str, str], tokens_per_iter: int, num_gpus: int,
+    skip_iters: int = 0,
 ) -> None:
-    pattern = re.compile(
+    time_pattern = re.compile(
         r"elapsed time per iteration \(ms\):\s*([0-9]*\.?[0-9]+(?:[eE][+-]?[0-9]+)?)"
     )
+    mem_pattern = re.compile(
+        r"max allocated:\s*([0-9]*\.?[0-9]+)"
+    )
     iter_times_ms: List[float] = []
+    max_mem_mb: List[float] = []
 
     proc = subprocess.Popen(
         cmd,
@@ -83,20 +89,35 @@ def _run_and_report_avg_throughput(
     assert proc.stdout is not None
     for line in proc.stdout:
         print(line, end="")
-        match = pattern.search(line)
-        if match:
-            iter_times_ms.append(float(match.group(1)))
+        time_match = time_pattern.search(line)
+        if time_match:
+            iter_times_ms.append(float(time_match.group(1)))
+        mem_match = mem_pattern.search(line)
+        if mem_match:
+            max_mem_mb.append(float(mem_match.group(1)))
 
     return_code = proc.wait()
 
     if iter_times_ms:
-        avg_iter_s = (sum(iter_times_ms) / len(iter_times_ms)) / 1000.0
-        tokens_per_sec = tokens_per_iter / avg_iter_s
-        tokens_per_sec_per_gpu = tokens_per_sec / num_gpus
-        print(
-            f"[launcher] Average throughput across {len(iter_times_ms)} logged iterations: "
-            f"{tokens_per_sec:.1f} tokens/s total | {tokens_per_sec_per_gpu:.1f} tokens/s/GPU"
-        )
+        measured = iter_times_ms[skip_iters:]
+        if not measured:
+            print(
+                f"[launcher] All {len(iter_times_ms)} logged iteration(s) skipped "
+                f"(skip_iters={skip_iters}); no throughput to report."
+            )
+        else:
+            avg_iter_s = (sum(measured) / len(measured)) / 1000.0
+            tokens_per_sec = tokens_per_iter / avg_iter_s
+            tokens_per_sec_per_gpu = tokens_per_sec / num_gpus
+            mem_suffix = ""
+            if max_mem_mb:
+                mem_suffix = f" | peak max-allocated memory: {max(max_mem_mb):.0f} MB/GPU"
+            skip_note = f" (skipped first {skip_iters})" if skip_iters else ""
+            print(
+                f"[launcher] Average throughput across {len(measured)} logged iterations{skip_note}: "
+                f"{tokens_per_sec:.1f} tokens/s total | {tokens_per_sec_per_gpu:.1f} tokens/s/GPU"
+                f"{mem_suffix}"
+            )
     else:
         print(
             "[launcher] No iteration time lines found in output."
@@ -245,6 +266,8 @@ def build_command(cfg: Dict[str, Any], megatron_root: Path) -> List[str]:
         str(training.get("lr_decay_style", "cosine")),
         "--eval-iters",
         str(training.get("eval_iters", logging_cfg.get("eval_iters", 1))),
+        "--lr-warmup-iters",
+        str(training.get("lr_warmup_iters", logging_cfg.get("lr_warmup_iters", 1))),
         "--eval-interval",
         str(training.get("eval_interval", logging_cfg.get("eval_interval", 100))),
         "--log-interval",
@@ -423,6 +446,24 @@ def main() -> int:
         action="store_true",
         help="Print command and exit without running",
     )
+    parser.add_argument(
+        "--skip-iters",
+        type=int,
+        default=None,
+        help="Skip the first N iterations when computing average throughput (overrides training.skip_iters in TOML)",
+    )
+    parser.add_argument(
+        "--nsys-profile",
+        action="store_true",
+        default=None,
+        help="Wrap torchrun with nsys profile (overrides profiling.nsys_profile in TOML)",
+    )
+    parser.add_argument(
+        "--nsys-output",
+        type=str,
+        default=None,
+        help="nsys output path; %%q{LOCAL_RANK} expands per-rank (overrides profiling.nsys_output in TOML)",
+    )
 
     args = parser.parse_args()
 
@@ -431,12 +472,43 @@ def main() -> int:
         distributed_cfg = cfg.setdefault("distributed", {})
         distributed_cfg["gpus_per_node"] = int(args.gpus_per_node)
 
+    training_cfg = cfg.get("training", {})
+    profiling_cfg = cfg.get("profiling", {})
+
     cmd = build_command(cfg, args.megatron_root)
+
+    nsys_enabled = bool(args.nsys_profile) or bool(profiling_cfg.get("nsys_profile", False))
+    wrapper_path: Optional[str] = None
+    if nsys_enabled:
+        nsys_output = args.nsys_output or str(profiling_cfg.get("nsys_output", "/tmp/megatron_${LOCAL_RANK}"))
+        nsys_trace = str(profiling_cfg.get("nsys_trace", "cuda,nvtx"))
+        megatron_profile_active = bool(
+            training_cfg.get("profile", cfg.get("logging", {}).get("profile", False))
+        )
+        # Build the nsys command that the wrapper will exec.
+        # $LOCAL_RANK is set by torchrun in each rank's environment before the wrapper runs.
+        nsys_cmd = f"nsys profile --trace={nsys_trace} --output={nsys_output}"
+        if megatron_profile_active:
+            nsys_cmd += " --capture-range=cudaProfilerApi --capture-range-end=stop"
+
+        # Write a per-rank wrapper script. torchrun sets LOCAL_RANK before exec'ing
+        # this script, so the output path expands correctly for each rank.
+        fd, wrapper_path = tempfile.mkstemp(suffix=".sh", prefix="megatron_nsys_")
+        with os.fdopen(fd, "w") as f:
+            f.write(f'#!/bin/bash\nexec {nsys_cmd} python3 "$@"\n')
+        os.chmod(wrapper_path, 0o755)
+
+        # Replace the script entry in cmd with --no-python + wrapper so torchrun
+        # execs the wrapper (not python directly) for each rank.
+        script_idx = next(i for i, x in enumerate(cmd) if "pretrain_gpt.py" in x)
+        cmd = cmd[:script_idx] + ["--no-python", wrapper_path] + cmd[script_idx:]
 
     print("Resolved command:")
     print(" ".join(shlex.quote(x) for x in cmd))
 
     if args.dry_run:
+        if wrapper_path:
+            os.unlink(wrapper_path)
         return 0
 
     env = os.environ.copy()
@@ -462,11 +534,15 @@ def main() -> int:
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     env["PYTHONPATH"] = f"{args.megatron_root}:{env.get('PYTHONPATH', '')}"
 
-    training_cfg = cfg.get("training", {})
     tokens_per_iter = int(training_cfg["global_batch_size"]) * int(training_cfg["seq_length"])
     num_gpus = int(distributed_cfg.get("gpus_per_node", 1)) * int(distributed_cfg.get("num_nodes", 1))
+    skip_iters = args.skip_iters if args.skip_iters is not None else int(training_cfg.get("skip_iters", 0))
 
-    _run_and_report_avg_throughput(cmd, env, tokens_per_iter, num_gpus)
+    try:
+        _run_and_report_avg_throughput(cmd, env, tokens_per_iter, num_gpus, skip_iters=skip_iters)
+    finally:
+        if wrapper_path:
+            os.unlink(wrapper_path)
     return 0
 
 
